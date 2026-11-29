@@ -202,6 +202,21 @@ class Case(unittest.TestCase):
             'request. We are closing this ticket only because your question has been answered. Your removal request itself '
             'stays open with the Data Privacy team under reference #0000.')
         self.assertEqual(fdb.classify(status), 'received')
+        # An address that is not read for requests, which names the right one after some explanation: read as "use our form".
+        moved = (
+            'Hello, Thank you for contacting us. Please note that this mailbox (privacy@broker1.example.com) is not monitored for '
+            'Data Subject Requests (DSRs). To ensure your request is received and processed promptly, please submit your request '
+            'through one of the following channels: Data Subject Requests (DSRs) Email: requests@broker1.example.com Web Form: Privacy Center')
+        self.assertEqual(fdb.classify(moved), 'moved')
+        request = self.sent_request('california')
+        self.assertEqual(fdb.read_reply(self.state, request['ref'], moved)['kind'], 'moved')
+        self.assertEqual(self.state['brokers'][request['broker']]['email'], 'requests@broker1.example.com', 'the letter goes to the address they named on their own domain')
+        # An auto-reply pointing at a form, read as "send more details" because it offered details to anyone who wanted them.
+        form = (
+            'THIS EMAIL RESPONSE IS AN AUTOREPLY. Thank you for contacting us. THIS EMAIL INBOX IS NOT MONITORED REGULARLY. '
+            'If you would like to make a data deletion request, please click here. If you require further details regarding the '
+            'type of request you would like to make, please see our privacy policy.')
+        self.assertEqual(fdb.classify(form), 'use_form')
 
     def test_a_reply_it_cannot_read_is_taught_once_and_read_from_then_on(self):
         request = self.sent_request('california')
@@ -214,6 +229,11 @@ class Case(unittest.TestCase):
                              ('received', 'ticket 4471 purge queue'), ('received', 'write to sample@example.com please'), ('received', 'see example.com/optout page')]:
             with self.assertRaises(fdb.Oops, msg=phrase):
                 fdb.teach(self.state, kind, phrase)
+        # Each refusal says what was wrong, so a phrase that is only too long is not mistaken for one that names someone.
+        with self.assertRaisesRegex(fdb.Oops, 'that was 14'):
+            fdb.teach(self.state, 'received', 'please allow sufficient time for our team to verify your identity and process it')
+        with self.assertRaisesRegex(fdb.Oops, 'numbers, addresses and links'):
+            fdb.teach(self.state, 'received', 'ticket 4471 purge queue')
         self.assertEqual(fdb.teach(self.state, 'received', '  In the PURGE queue ')['share'], ['received: in the purge queue'])
         self.assertEqual(fdb.read_reply(self.state, request['ref'], odd)['kind'], 'received')
         # Teaching the same words again changes the rule; it does not pile up.
@@ -305,9 +325,9 @@ class Case(unittest.TestCase):
             def select(self, folder, readonly=False):
                 calls.append(('select', folder, readonly))
 
-            def search(self, charset, key, value):
-                calls.append(('search', key, value))
-                return 'OK', [b' '.join(sorted(box)) if value == '"' + ref + '"' else b'']
+            def search(self, charset, *criteria):
+                calls.append(('search',) + criteria)
+                return 'OK', [b' '.join(sorted(box)) if criteria == ('SUBJECT', '"' + ref + '"') else b'']
 
             def fetch(self, number, what):
                 calls.append(('fetch', what))
@@ -328,12 +348,79 @@ class Case(unittest.TestCase):
         # It only looks: the folder is opened read-only, messages are peeked at, and only its own references are searched for.
         self.assertIn(('select', 'INBOX', True), calls)
         self.assertEqual({call[1] for call in calls if call[0] == 'fetch'}, {'(BODY.PEEK[])'})
-        self.assertEqual({call[2] for call in calls if call[0] == 'search'}, {'"' + ref + '"'}, 'a letter that was never sent is not searched for')
+        since = fdb.imap_day(request['sent_at'])
+        self.assertEqual({call[1:] for call in calls if call[0] == 'search'}, {('SUBJECT', '"' + ref + '"'), ('SINCE', since, 'OR', 'FROM', '"mailer-daemon"', 'FROM', '"postmaster"'), ('FROM', '"@' + domain + '"', 'SINCE', since)},
+                         'only its own references, bounces and the broker\'s own domain are searched for; a letter that was never sent is not')
         self.assertTrue(all(call[2] for call in calls if call[0] == 'connect'))
         self.assertNotIn(draft['ref'], str(calls))
         # A second look reads nothing twice.
         self.assertEqual(fdb.inbox(self.state, 'app-password-for-test', Mailbox), [])
         self.assertNotIn('app-password-for-test', json.dumps(self.state))
+
+    def test_a_bounce_and_a_reply_that_drops_the_reference_are_still_read(self):
+        from email.message import EmailMessage
+        fdb.set_profile(self.state, 'Avery Exampleton', 'avery@example.com', 'Sampleville', 'CA', 'USA', 'california')  # only the brokers below
+        for n in (1, 2, 3):
+            self.state['brokers']['b-' + str(n)] = {'name': 'Broker ' + str(n), 'email': 'privacy@broker' + str(n) + '.example.com', 'website': 'https://broker' + str(n) + '.example.com'}
+        self.state['brokers']['b-4'] = {'name': 'Broker 1 Again', 'email': 'other@broker1.example.com', 'website': 'https://broker1.example.com'}  # once privacy@broker4, corrected
+        self.state['brokers']['b-5'] = {'name': 'Free Mail Broker', 'email': 'brokerfive@freemail.example.com', 'website': ''}
+        made = {r['broker']: r for r in fdb.prepare(self.state, 10)}
+        fdb.mark_sent(self.state, [r['ref'] for r in made.values()])
+        dead, quiet = made['b-2'], made['b-3']
+        self.state['brokers']['b-2']['website'] = ''  # no form to fall back on, so the bounce closes the request
+
+        bounce = EmailMessage()
+        bounce['From'], bounce['Subject'], bounce['Message-ID'] = 'Mail Delivery Subsystem <mailer-daemon@mail.example.com>', 'Delivery Status Notification (Failure)', '<bounce@example.com>'
+        bounce.set_content("Address not found. Your message wasn't delivered to privacy@broker2.example.com because the address couldn't be found.")
+        bounce.add_attachment('From: x\nSubject: ' + dead['subject'] + '\n', subtype='rfc822-headers')
+        reply = EmailMessage()
+        reply['From'], reply['Subject'], reply['Message-ID'] = 'privacy@broker3.example.com', 'Identity Verification Required', '<reply@example.com>'
+        reply.set_content("Please respond to this email with a copy of your driver's license or passport.")
+        # A bounce from before the letter was sent again to a corrected address names the old address. It is not a bounce of this letter.
+        old = EmailMessage()
+        old['From'], old['Subject'], old['Message-ID'] = 'Mail Delivery Subsystem <mailer-daemon@mail.example.com>', 'Delivery Status Notification (Failure)', '<old-bounce@example.com>'
+        old.set_content("Address not found. Your message wasn't delivered to privacy@broker4.example.com because the domain couldn't be found.")
+        old.add_attachment('From: x\nTo: privacy@broker4.example.com\nSubject: ' + made['b-4']['subject'] + '\n', subtype='rfc822-headers')
+        box = {b'6': bytes(old), b'7': bytes(bounce), b'8': bytes(reply)}
+        searched = []
+
+        class Mailbox:
+            def __init__(self, host, ssl_context=None):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *problem):
+                return False
+
+            def login(self, user, password):
+                pass
+
+            def select(self, folder, readonly=False):
+                assert readonly
+
+            def search(self, charset, *criteria):
+                searched.append(criteria)
+                since = fdb.imap_day(dead['sent_at'])
+                hits = {('SINCE', since, 'OR', 'FROM', '"mailer-daemon"', 'FROM', '"postmaster"'): b'6 7', ('FROM', '"@broker3.example.com"', 'SINCE', since): b'8'}
+                return 'OK', [hits.get(criteria, b'')]
+
+            def fetch(self, number, what):
+                return 'OK', [(b'x', box[number]), b')']
+
+        os.environ['FDB_IMAP_HOST'] = 'imap.example.com'
+        self.addCleanup(os.environ.pop, 'FDB_IMAP_HOST', None)
+        self.enterContext(mock.patch.object(fdb, 'SHARED_MAIL', fdb.SHARED_MAIL | {'freemail.example.com'}))
+        found = fdb.inbox(self.state, 'app-password-for-test', Mailbox)
+        self.assertEqual([(item['ref'], item['kind']) for item in found], [(dead['ref'], 'bounced'), (quiet['ref'], 'wants_id')])
+        self.assertEqual(dead['state'], 'bounced', 'the bounce is matched by the copy of the letter it carries')
+        self.assertIn('I do not agree to send one', found[1]['answer']['body'], 'the reply with no reference is answered like any other')
+        domains = {c[1] for c in searched if c[0] == 'FROM'}
+        self.assertEqual(domains, {'"@broker2.example.com"', '"@broker3.example.com"'}, 'two open requests share broker1.example.com and a free mail domain names nobody, so neither is searched by sender')
+        self.assertEqual(fdb.inbox(self.state, 'app-password-for-test', Mailbox), [], 'nothing is read twice')
+        self.assertNotIn(made['b-4']['state'], ('bounced', 'form'), 'the old bounce left the corrected letter alone')
+        self.assertEqual(fdb.imap_day(0), '01-Jan-1970')
 
     def test_form_sheets_can_be_kept_to_brokers_the_person_names(self):
         self.person()

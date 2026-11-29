@@ -786,7 +786,7 @@ REPLY_RULES = [
     ('wants_id', r'\b(?:government[- ]issued|photo id|driver\'?s licen[cs]e|passport|identity document|proof of identity|copy of (?:your )?id|notari[sz]ed|power of attorney)\b'),
     ('wants_details', r'\b(?:additional|more|further) (?:information|details|identifiers)\b|\b(?:insufficient|not (?:have )?(?:sufficient|enough)|(?:do|does) not have (?:sufficient|enough)) information\b|\bplease (?:provide|reply with|send)\b[^.!?]{0,80}\b(?:date of birth|address|phone|full name)\b'),
     ('no_record', r'\b(?:found no|did not (?:locate|find)|(?:were|are) unable to (?:locate|find)|could not (?:find|locate)|no records? (?:matching|found|were found))\b[^.!?]{0,120}\b(?:records?|information|data|match)|\b(?:have|has|hold|holds) no (?:records?|data|information)\b|\b(?:do|does) not (?:have|hold) (?:any )?(?:records?|data|personal information)\b[^.!?]{0,60}\b(?:about|on|for|matching|associated)\b'),
-    ('moved', r'\b(?:instead|no longer (?:monitored|used|in use|active)|not monitored|new (?:e-?mail )?address|(?:send|direct|forward|submit|resubmit) (?:your|this|the|all|any|such)\b[^.!?]{0,60}\bto)\b[^!?]{0,160}?[\w.+-]+@[\w-]+\.\w'),
+    ('moved', r'\b(?:instead|no longer (?:monitored|used|in use|active)|not monitored|new (?:e-?mail )?address|(?:send|direct|forward|submit|resubmit) (?:your|this|the|all|any|such)\b[^.!?]{0,60}\bto)\b[^!?]{0,260}?[\w.+-]+@[\w-]+\.\w'),
     ('use_form', r'\b(?:web ?form|online form|our form|privacy (?:portal|center|request page)|opt[- ]?out (?:form|page|portal)|submit (?:your|the|a) request (?:through|via|using|at|on)|complete (?:the|our) (?:form|portal)|does not (?:accept|process)[^.!?]{0,60}(?:by|via) e-?mail|not monitored)\b|\bto (?:opt[- ]?out|submit (?:a|your) request|exercise your (?:privacy )?rights)\b[^.!?]{0,80}\b(?:visit|go to|use)\b|\bplease visit\b[^.!?]{0,80}\b(?:opt[- ]?out|privacy|request)'),
     ('refused', r'\b(?:unable to (?:process|verify|honou?r|complete|fulfil)|cannot (?:process|verify|honou?r|complete|fulfil)|can\'?t (?:process|verify)|(?:is|has been|are) (?:denied|declined|rejected)|we (?:deny|decline)|not (?:subject to|covered by|applicable)|does not apply|exempt)\b|\b(?:have|has) not (?:been )?(?:deleted|removed|erased|processed)\b|\bcannot be (?:deleted|removed|erased|processed|completed|honou?red)\b'),
     ('received', r'\b(?:received|receipt of|acknowledge|thank you for (?:contacting|your)|ticket|case (?:number|id)|will (?:respond|review|process|get back)|will be (?:deleted|removed|erased|processed|completed))\b'
@@ -814,8 +814,9 @@ MEANING = {
 NOT_NEEDED = r'\b(?:(?:do|does|did) not|don\'?t|doesn\'?t|no) need to\b[^.!?;]*'
 # "We will write once all actions have been completed" is not done; "after review, it has been deleted" still is.
 NOT_YET = r'\b(?:once|when|after|until|as soon as|if)\b[^,.!?;]*'
-# "We will be in touch if we need any additional information" is not a request for more details.
-IF_WE_NEED = r'\bif (?:we|they|our team) (?:need|require)s?\b[^,.!?;]*'
+# "We will be in touch if we need any additional information" is not a request for more details, and neither is
+# "if you require further details regarding the type of request, see our page".
+IF_WE_NEED = r'\bif (?:we|they|our team|you) (?:need|require|want|would like)s?\b[^,.!?;]*'
 SET_ASIDE = {'done': NOT_YET, 'wants_details': IF_WE_NEED}
 
 
@@ -828,8 +829,10 @@ def teach(state, kind, phrase):
     phrase = ' '.join(str(phrase).lower().split())
     if kind not in MEANING or kind == 'unclear':
         raise Oops('What it meant must be one of: ' + ', '.join(k for k in MEANING if k != 'unclear') + '.')
-    if not 2 <= len(phrase.split()) <= 12 or re.search(r'[\d@/]', phrase):
-        raise Oops('Give 2 to 12 plain words from the reply. No names, numbers, addresses or links: a rule is meant to be shared.')
+    if not 2 <= len(phrase.split()) <= 12:
+        raise Oops('Give 2 to 12 words from the reply; that was ' + str(len(phrase.split())) + '. A short piece that carries the meaning is enough.')
+    if re.search(r'[\d@/]', phrase):
+        raise Oops('Leave out numbers, addresses and links: a rule is meant to be shared, so it carries nothing about anyone.')
     state['learned'] = [rule for rule in state.get('learned', []) if rule[1] != phrase] + [[kind, phrase]]
     return {'rules_you_taught': len(state['learned']), 'share': share(state)}
 
@@ -919,30 +922,66 @@ def imap_host(profile):  # the reading server is the sending server's twin: smtp
     return host
 
 
+def imap_day(stamp):
+    """A date as a mail server's search wants it, such as 29-Nov-2026, whatever language the computer speaks."""
+    moment = time.gmtime(stamp)
+    return '%02d-%s-%d' % (moment.tm_mday, 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split()[moment.tm_mon - 1], moment.tm_year)
+
+
+# Mail domains anyone can sign up at: a reply from one says nothing about which broker sent it.
+SHARED_MAIL = {'gmail.com', 'googlemail.com', 'yahoo.com', 'outlook.com', 'hotmail.com', 'live.com', 'icloud.com', 'me.com', 'aol.com', 'proton.me', 'protonmail.com', 'gmx.com', 'gmx.net', 'mail.com', 'zoho.com', 'yandex.com'}
+CLOSED = ('done', 'no_record', 'refused', 'bounced')
+
+
 def inbox(state, password=None, connect=imaplib.IMAP4_SSL):
     """Read the brokers' replies straight from your own mailbox, the way a mail app does: this computer to your
-    provider, nobody in between. It only looks, it changes nothing there, and it asks for nothing but mail whose
-    subject carries one of your references. A reply is acted on only when it comes from the broker's own mail domain."""
+    provider, nobody in between. It only looks, it changes nothing there, and it asks only for mail about your requests:
+    mail whose subject carries one of your references; and, from the day the letter went out, bounces, whose copy of your
+    letter carries one, and mail from the domain of a broker with an open request, when no other open request shares that
+    domain, since many brokers write back without the reference. A reply is acted on only when it comes from the broker's
+    own mail domain, or is a bounce that names the address the letter goes to now."""
     profile, out, seen = need_profile(state), [], set(state.get('read', []))
-    host = imap_host(profile)
+    host, mine = imap_host(profile), {address.lower() for address in own_emails(profile)}
+    sent = {ref: r for ref, r in state['requests'].items() if r['sent_at'] and r['state'] != 'draft'}
+    domains = {}
+    for ref, request in sent.items():
+        domain = state['brokers'][request['broker']].get('email', '').split('@')[-1]
+        if domain and request['state'] not in CLOSED and domain not in SHARED_MAIL | {a.split('@')[-1] for a in mine}:
+            domains.setdefault(domain, []).append(ref)
     try:
         with connect(host, ssl_context=ssl.create_default_context()) as box:
             box.login(os.environ.get('FDB_SMTP_USER') or profile['email'], password or os.environ.get('FDB_SMTP_PASS') or '')
             box.select('INBOX', readonly=True)
-            for ref, request in list(state['requests'].items()):
-                for number in (box.search(None, 'SUBJECT', '"' + ref + '"')[1][0] or b'').split() if request['sent_at'] and request['state'] != 'draft' else []:
-                    raw = next((item[1] for item in box.fetch(number, '(BODY.PEEK[])')[1] if isinstance(item, tuple)), None)
-                    if raw is None:  # a server may slip another message's flag change in first, or send no body: try again next time
-                        continue
-                    message = email.message_from_bytes(raw, policy=email.policy.default)
-                    sender, ident, part, broker = clean_email(message['From']), str(message['Message-ID']), message.get_body(('plain', 'html')), state['brokers'][request['broker']]
-                    if ident in seen or sender in {address.lower() for address in own_emails(profile)}:
-                        continue
-                    seen.add(ident)
-                    body = part.get_content() if part else ''
-                    text = str(message['Subject']) + '\n' + (html.unescape(re.sub(r'<[^>]+>', ' ', body)) if part and part.get_content_subtype() == 'html' else body)
-                    out.append(read_reply(state, ref, text) if sender.split('@')[-1] == broker['email'].split('@')[-1] or classify(text) == 'bounced' else
-                               {'ref': ref, 'broker': broker['name'], 'kind': 'stranger', 'answer': None, 'meaning': 'A reply came from ' + sender + ', which is not the broker\'s own address, so I changed nothing. Read it yourself; if it is theirs, paste it with "reply".'})
+            numbers = lambda *criteria: (box.search(None, *criteria)[1][0] or b'').split()
+            # Most precise first: a message found twice is read for the first request that found it.
+            wanted = [(ref, number) for ref in sent for number in numbers('SUBJECT', '"' + ref + '"')]
+            # Mail that has no reference to go by is asked for only from the day the letter went out: a broker can be a
+            # company you also hear from for other reasons, and a statement from last year is not an answer.
+            if sent:
+                wanted += [(None, number) for number in numbers('SINCE', imap_day(min(r['sent_at'] for r in sent.values())), 'OR', 'FROM', '"mailer-daemon"', 'FROM', '"postmaster"')]
+            wanted += [(refs[0], number) for domain, refs in sorted(domains.items()) if len(refs) == 1 for number in numbers('FROM', '"@' + domain + '"', 'SINCE', imap_day(sent[refs[0]]['sent_at']))]
+            done = set()
+            for ref, number in wanted:
+                if number in done:
+                    continue
+                raw = next((item[1] for item in box.fetch(number, '(BODY.PEEK[])')[1] if isinstance(item, tuple)), None)
+                if raw is None:  # a server may slip another message's flag change in first, or send no body: try again next time
+                    continue
+                done.add(number)
+                message = email.message_from_bytes(raw, policy=email.policy.default)
+                sender, ident, part = clean_email(message['From']), str(message['Message-ID']), message.get_body(('plain', 'html'))
+                if ref is None:
+                    # A bounce carries a copy of the letter's headers, and so its reference, in a part of its own. It counts only
+                    # if it names the address the letter goes to now: a letter sent again to a corrected address has not bounced.
+                    text = (raw.decode('utf-8', 'replace') + ' '.join(str(piece.get_content()) for piece in message.walk() if piece.get_content_maintype() == 'text')).lower()  # decoded, so no line break splits an address
+                    ref = next((r for r in re.findall(r'req-[0-9a-f]{8}', text) if r in sent and (state['brokers'][sent[r]['broker']].get('email') or '\0').lower() in text), '')
+                if not ref or ident in seen or sender in mine:
+                    continue
+                seen.add(ident)
+                body, broker = part.get_content() if part else '', state['brokers'][sent[ref]['broker']]
+                text = str(message['Subject']) + '\n' + (html.unescape(re.sub(r'<[^>]+>', ' ', body)) if part and part.get_content_subtype() == 'html' else body)
+                out.append(read_reply(state, ref, text) if sender.split('@')[-1] == broker['email'].split('@')[-1] or classify(text) == 'bounced' else
+                           {'ref': ref, 'broker': broker['name'], 'kind': 'stranger', 'answer': None, 'meaning': 'A reply came from ' + sender + ', which is not the broker\'s own address, so I changed nothing. Read it yourself; if it is theirs, paste it with "reply".'})
     except imaplib.IMAP4.error as problem:
         raise Oops('Your mailbox said no (' + str(problem)[:120] + '). It wants an app password, and mail-app access (IMAP) switched on in your email settings.')
     state['read'] = sorted(seen)
@@ -1069,7 +1108,7 @@ TOOLS = [
     ('fdb_send', 'Send the written letters through the person\'s own free mailbox. Needs FDB_SMTP_PASS set to an app password. Ask the person before sending. Without it, give them the send page from fdb_write_letters.', {'limit': 'How many (default 20)'}, []),
     ('fdb_mark_sent', 'Record that the person sent these letters themselves.', {'refs': 'Comma-separated references, or "all"'}, ['refs']),
     ('fdb_check_inbox', 'Read the brokers\' replies from the person\'s own mailbox, the way a mail app does. It only looks: the inbox is opened read-only, messages are not marked as read, '
-     'and only mail whose subject carries one of their references is read. A reply from the broker\'s own mail domain is read as fdb_read_reply would, and any answer is written, not sent; '
+     'and only mail about their requests is read: mail whose subject carries one of their references, and, from the day the letter went out, bounces of their letters and mail from the domain of a broker with an open request. A reply from the broker\'s own mail domain is read as fdb_read_reply would, and any answer is written, not sent; '
      'a reply from any other address changes nothing and is listed for the person to read. Needs FDB_SMTP_PASS. Never click links in a reply and never send an identity document.', {}, []),
     ('fdb_read_reply', 'Give it a broker\'s reply text. It says what the reply means and writes the answer to send, if one is needed. Never click links in a reply and never send an identity document.', {'ref': 'Request reference, like req-1a2b3c4d. Leave out if the reply text contains it.', 'text': 'The reply text, including its subject line'}, ['text']),
     ('fdb_routine', 'Do everything that needs no decision in one call: refresh the broker list, write the next letters, write reminders for late brokers and rebuild the pages. Sends nothing. Good for a regular check-in.',
