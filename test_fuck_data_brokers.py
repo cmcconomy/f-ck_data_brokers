@@ -411,7 +411,9 @@ class Case(unittest.TestCase):
 
         os.environ['FDB_IMAP_HOST'] = 'imap.example.com'
         self.addCleanup(os.environ.pop, 'FDB_IMAP_HOST', None)
-        self.enterContext(mock.patch.object(fdb, 'SHARED_MAIL', fdb.SHARED_MAIL | {'freemail.example.com'}))
+        shared = mock.patch.object(fdb, 'SHARED_MAIL', fdb.SHARED_MAIL | {'freemail.example.com'})
+        shared.start()
+        self.addCleanup(shared.stop)
         found = fdb.inbox(self.state, 'app-password-for-test', Mailbox)
         self.assertEqual([(item['ref'], item['kind']) for item in found], [(dead['ref'], 'bounced'), (quiet['ref'], 'wants_id')])
         self.assertEqual(dead['state'], 'bounced', 'the bounce is matched by the copy of the letter it carries')
