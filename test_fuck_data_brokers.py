@@ -46,7 +46,7 @@ class Case(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         os.environ['FDB_HOME'] = self.folder.name
-        for key in ('FDB_SMTP_HOST', 'FDB_SMTP_PASS', 'FDB_SMTP_USER'):
+        for key in ('FDB_SMTP_HOST', 'FDB_SMTP_PASS', 'FDB_SMTP_USER', 'FDB_SMTP_PORT', 'FDB_SMTP_SSL'):
             os.environ.pop(key, None)
         self.state = fdb.load()
         # The tests build their own lists; the platform file shipped with the tool is used only by the tests that say so.
@@ -118,7 +118,9 @@ class Case(unittest.TestCase):
 
     def test_each_place_gets_its_own_law_and_the_letter_carries_no_street_address(self):
         cites = {'california': '1798.105', 'us_other': 'my state of residence', 'quebec': 'section 28.1', 'canada_other': 'Principle 4.3.8', 'eu': 'Article 17(1) of the General Data Protection Regulation',
-                 'uk': 'UK General Data Protection Regulation', 'brazil': 'Law No. 13,709/2018', 'australia': 'Australian Privacy Principle 7.6', 'other': 'your privacy policy'}
+                 'uk': 'UK General Data Protection Regulation', 'brazil': 'Law No. 13,709/2018', 'australia': 'Australian Privacy Principle 7.6',
+                 'switzerland': 'Article 30 paragraph 2 letter b', 'mexico': 'Article 24 of Mexico', 'south_africa': 'section 11(3)(b)', 'japan': 'Article 27, paragraph (2)',
+                 'other': 'your privacy policy'}
         for place, cite in cites.items():
             state = {'profile': None, 'brokers': {}, 'requests': {}}
             fdb.set_profile(state, 'Avery Exampleton', 'avery@example.com', 'Sampleville', 'CA', 'USA', place)
@@ -212,12 +214,20 @@ class Case(unittest.TestCase):
         request = self.sent_request('california')
         self.assertEqual(fdb.read_reply(self.state, request['ref'], moved)['kind'], 'moved')
         self.assertEqual(self.state['brokers'][request['broker']]['email'], 'requests@broker1.example.com', 'the letter goes to the address they named on their own domain')
-        # An auto-reply pointing at a form, read as "send more details" because it offered details to anyone who wanted them.
-        form = (
+        # An autoreply that points to the broker's portal, read as "wants more details" because it offers further details.
+        portal = (
             'THIS EMAIL RESPONSE IS AN AUTOREPLY. Thank you for contacting us. THIS EMAIL INBOX IS NOT MONITORED REGULARLY. '
-            'If you would like to make a data deletion request, please click here. If you require further details regarding the '
-            'type of request you would like to make, please see our privacy policy.')
-        self.assertEqual(fdb.classify(form), 'use_form')
+            'IF YOU REQUIRE ACTION, PLEASE DO THE FOLLOWING: To ensure efficient processing of any request please utilize the '
+            'appropriate link provided below to access our submission portal for the type of request you would like to make. '
+            'If you would like to make a data deletion request, please click here. If you require further details regarding '
+            'the type of request you would like to make or for general matters, please visit our Privacy Policy.')
+        self.assertEqual(fdb.classify(portal), 'use_form')
+        for offer in ('For more information, please see our privacy policy.', 'For further details about our practices, visit our site.'):
+            self.assertNotEqual(fdb.classify(offer), 'wants_details', offer)
+        for demand in ('If you want us to process this request please provide your full address and date of birth.',
+                       'If you require us to delete your data please provide the email address associated with your account.',
+                       'For further details on your request we will need your date of birth and postal address.'):
+            self.assertEqual(fdb.classify(demand), 'wants_details', demand)  # no comma to stop at, and still a demand
 
     def test_a_reply_it_cannot_read_is_taught_once_and_read_from_then_on(self):
         request = self.sent_request('california')
@@ -252,7 +262,7 @@ class Case(unittest.TestCase):
             steps = fdb.more(self.state)
             seen.update(steps)
             self.assertTrue(all('https://' in step for step in steps), place)
-            self.assertEqual(bool(steps), place not in ('brazil', 'other'), place)
+            self.assertEqual(bool(steps), place not in ('brazil', 'switzerland', 'mexico', 'south_africa', 'japan', 'other'), place)
         self.assertEqual(len(seen), len(fdb.MORE))
         self.assertTrue(all(place in fdb.PLACES for places, _ in fdb.MORE for place in places))
         fdb.set_profile(self.state, 'Sample Person', 'sample@example.com', 'Town', '', '', 'uk')
@@ -604,9 +614,9 @@ class Case(unittest.TestCase):
             fdb.send_all(self.state)
         self.assertIn('app password', str(caught.exception))
 
-    def mail_server(self, fail_after=None):
+    def mail_server(self, fail_after=None, refuse=()):
         """A stand-in for the mail provider: records what the tool does with it and sends nothing anywhere."""
-        seen = {'messages': [], 'tls': None, 'login': None, 'host': None}
+        seen = {'messages': [], 'tls': None, 'login': None, 'host': None, 'implicit': False}
 
         class Server:
             def __init__(self, host, port, local_hostname=None, timeout=None):
@@ -627,9 +637,35 @@ class Case(unittest.TestCase):
             def send_message(self, message):
                 if fail_after is not None and len(seen['messages']) >= fail_after:
                     raise fdb.smtplib.SMTPServerDisconnected('connection lost')
+                if message['To'] in refuse:  # what a server says at RCPT TO for an address it knows does not exist
+                    raise fdb.smtplib.SMTPRecipientsRefused({message['To']: (550, b'5.1.1 The email account that you tried to reach does not exist')})
                 seen['messages'].append(message)
 
-        return seen, mock.patch.object(fdb.smtplib, 'SMTP', Server), mock.patch.object(fdb.time, 'sleep', lambda seconds: None)
+        class Implicit(Server):  # SMTPS: encrypted from the first byte, so the server offers no STARTTLS
+            def __init__(self, host, port, local_hostname=None, timeout=None, context=None):
+                super().__init__(host, port, local_hostname, timeout)
+                seen['tls'], seen['implicit'] = context, True
+
+            def starttls(self, context=None):
+                raise fdb.smtplib.SMTPNotSupportedError('STARTTLS extension not supported by server.')
+
+        return seen, mock.patch.multiple(fdb.smtplib, SMTP=Server, SMTP_SSL=Implicit), mock.patch.object(fdb.time, 'sleep', lambda seconds: None)
+
+    def test_port_465_is_encrypted_from_the_first_byte(self):
+        """Self-hosted mail often takes letters only on 465 (implicit TLS, SMTPS); FDB_SMTP_SSL=1 asks for it on any other port."""
+        fdb.set_profile(self.state, 'Avery Exampleton', 'avery@example.org', '', '', '', 'other')
+        fdb.import_registry(self.state, REGISTRY)
+        fdb.prepare(self.state, 2)
+        for settings, port in (({'FDB_SMTP_PORT': '465'}, 465), ({'FDB_SMTP_PORT': '2465', 'FDB_SMTP_SSL': '1'}, 2465)):
+            seen, server, no_wait = self.mail_server()
+            with server, no_wait, mock.patch.dict(os.environ, {'FDB_SMTP_HOST': 'mail.example.org', **settings}):
+                fdb.send_all(self.state, 1, 'app-password-for-test')
+            self.assertEqual(seen['host'], ('mail.example.org', port))
+            self.assertTrue(seen['implicit'])
+            self.assertEqual(seen['tls'].verify_mode, ssl.CERT_REQUIRED, 'the server is checked before the password is given')
+            self.assertTrue(seen['tls'].check_hostname)
+            self.assertEqual(seen['login'], ('avery@example.org', 'app-password-for-test'))
+            self.assertEqual(len(seen['messages']), 1)
 
     def test_sending_goes_through_an_encrypted_checked_connection_and_records_each_letter(self):
         fdb.set_profile(self.state, 'Avery Exampleton', 'avery@gmail.com', 'Sampleville', 'CA', 'USA', 'california')
@@ -648,6 +684,7 @@ class Case(unittest.TestCase):
         first = seen['messages'][0]
         self.assertEqual(first['From'], 'avery@gmail.com')
         self.assertEqual(first['To'], 'privacy@broker1.example.com')
+        self.assertTrue(first['Date'] and first['Message-ID'].endswith('@gmail.com>'), 'mail with no Date or Message-ID is spam')
         self.assertIn('1798.105', first.get_content())
         self.assertEqual(len(done), 3)
         self.assertEqual({r['state'] for r in self.state['requests'].values()}, {'sent'})
@@ -670,6 +707,20 @@ class Case(unittest.TestCase):
             fdb.send_all(self.state, 20, 'x')
         self.assertEqual(len(again['messages']), 3, 'only the three that never went are sent')
         self.assertEqual({m['To'] for m in again['messages']} & {m['To'] for m in seen['messages']}, set())
+
+    def test_an_address_the_mail_server_refuses_is_a_bounce_and_the_rest_still_go(self):
+        fdb.set_profile(self.state, 'Avery Exampleton', 'avery@gmail.com', '', '', '', 'other')
+        fdb.import_registry(self.state, REGISTRY)
+        made = fdb.prepare(self.state, 4)
+        dead = self.state['brokers'][made[1]['broker']]['email']
+        seen, server, no_wait = self.mail_server(refuse=[dead])
+        with server, no_wait:
+            done = fdb.send_all(self.state, 20, 'x')
+        self.assertEqual(len(seen['messages']), 3, 'one refused address never holds up the others')
+        self.assertIn(made[1]['ref'] + ' (bounced: ' + dead + ' does not exist)', done)
+        self.assertIn(self.state['requests'][made[1]['ref']]['state'], ('form', 'bounced'), 'handled like a bounce reply')
+        with server, no_wait:
+            self.assertEqual(fdb.send_all(self.state, 20, 'x'), [], 'and never tried again')
 
     def test_answers_reminders_and_notices_wait_on_the_send_page_and_go_out_with_send(self):
         request = self.sent_request('california')
@@ -746,6 +797,16 @@ class Case(unittest.TestCase):
         quiet.update(due_at=fdb.now() - 40 * fdb.DAY, reminded=fdb.now() - 30 * fdb.DAY)
         self.assertEqual(fdb.chase(state)['complaints'], [])
 
+    def test_a_broker_that_wrote_back_is_never_told_it_did_not_answer(self):
+        request = self.sent_request('california')
+        fdb.read_reply(self.state, request['ref'], 'To process your request, please provide a copy of a government-issued photo ID.')
+        request['due_at'] = fdb.now() - 1
+        reminder = fdb.chase(self.state)['reminders'][0]
+        self.assertNotIn('no answer', reminder['body'], 'they did answer: a broker could wave the reminder away on that')
+        self.assertIn('you have not confirmed that it was carried out', reminder['body'])
+        request['reminded'] = fdb.now() - 40 * fdb.DAY
+        self.assertEqual(fdb.chase(self.state)['complaints'][0]['why'], 'did not carry it out, even after a reminder')
+
     def test_without_a_connection_the_list_shipped_with_the_tool_is_used(self):
         if not fdb.BUNDLED_LIST.exists():
             self.skipTest('no bundled list yet')
@@ -780,7 +841,7 @@ class Case(unittest.TestCase):
         self.assertEqual(self.state['profile']['name'], 'Avery Exampleton', 'nothing they typed was thrown away')
         self.assertIn('Pick one number from the list', shown.getvalue())
         # A bad name keeps the other answers and asks again.
-        answers = iter(['Avery', 'avery@example.com', '', '', '', '', '9', 'Avery Exampleton', '', '', '', '', '', ''])
+        answers = iter(['Avery', 'avery@example.com', '', '', '', '', str(list(fdb.PLACES).index('other') + 1), 'Avery Exampleton', '', '', '', '', '', ''])
         with mock.patch('builtins.input', lambda prompt='': next(answers)), contextlib.redirect_stdout(io.StringIO()):
             fdb.do_setup(self.state)
         self.assertEqual((self.state['profile']['name'], self.state['profile']['place']), ('Avery Exampleton', 'other'))
@@ -977,7 +1038,27 @@ class Case(unittest.TestCase):
         fdb.MORE_LIST = Path(self.folder.name, 'dead.json')
         fdb.MORE_LIST.write_text(json.dumps({'dead': {'gone@dead.example.com': 'no mail records', 'gone@other.example.com': 'no mail records'}}), encoding='utf-8')
         self.assertEqual({k: b['email'] for k, b in fdb.usable(twice).items()}, {'ca-1': 'privacy@twice.example.com', 'ca-2': ''})
+        # A registrant that has closed, or that its own pages show is no broker, is written to by nobody.
+        fdb.MORE_LIST.write_text(json.dumps({'left_out': {'ca-2': {'name': 'Once Listed LLC', 'checked': '2026-11-29', 'why': 'closed'}}}), encoding='utf-8')
+        self.assertEqual(list(fdb.usable(twice)), ['ca-1'])
+        shipped = json.loads(self.more.read_text(encoding='utf-8'))
+        self.assertTrue(shipped['left_out'] and all(entry.get('name') and entry.get('checked') and len(entry.get('why', '')) > 20 for entry in shipped['left_out'].values()), 'every registrant left out says when it was read and why')
         self.assertRegex(data['sources']['or']['captured'], r'^\d{4}-\d\d-\d\d$')
+
+    def test_everything_waiting_goes_to_the_address_the_list_has_when_it_goes(self):
+        """Issue 35: 5x5's registered address stopped taking mail. Once it is marked dead, nothing more goes there."""
+        fdb.set_profile(self.state, 'Avery Exampleton', 'avery@example.org', '', '', '', 'other')
+        two = {'ca-1': {'name': 'One Listed LLC', 'email': 'gone@one.example.com'}, 'or-1': {'name': 'One', 'email': 'privacy@one.example.com', 'same_as': 'ca-1'},
+               'ca-2': {'name': 'Two Listed LLC', 'email': 'gone@two.example.com'}, 'or-2': {'name': 'Two', 'email': 'privacy@two.example.com', 'same_as': 'ca-2'}}
+        fdb.take(self.state, fdb.usable(two))
+        first = fdb.prepare(self.state, 2)[0]
+        fdb.mark_sent(self.state, [first['ref']])
+        first['due_at'] = 1
+        fdb.chase(self.state)  # a reminder waits, written while the old address was the only one known
+        fdb.MORE_LIST = Path(self.folder.name, 'dead.json')
+        fdb.MORE_LIST.write_text(json.dumps({'dead': {'gone@one.example.com': 'no mail records', 'gone@two.example.com': 'no mail records'}}), encoding='utf-8')
+        fdb.take(self.state, fdb.usable(two))
+        self.assertEqual(sorted((i['label'], i['to']) for i in fdb.unsent(self.state)), [('reminder', 'privacy@one.example.com'), ('request', 'privacy@two.example.com')])
 
     def test_an_address_found_on_the_company_s_pages_fills_a_gap_and_a_typo_does_not_split_a_company(self):
         fixes = {'dead': {'privacy@brandnew.example.com': 'answers that it is not read for privacy requests'},
@@ -1177,6 +1258,42 @@ class Case(unittest.TestCase):
         steps = fdb.more(self.state)
         self.assertTrue(any('donotcall.gov.au' in step for step in steps) and any('idcare.org' in step for step in steps))
         self.assertTrue(all('National Do Not Call Registry' not in step and 'FTC' not in step for step in steps), 'no US advice for Australians')
+
+    def test_switzerland_and_mexico_quote_their_own_law_and_the_eea_shares_the_gdpr(self):
+        self.assertEqual((fdb.PLACES['switzerland'], fdb.PLACES['mexico']), (('Switzerland', 'fadp'), ('Mexico', 'lfpdppp')))
+        self.assertEqual(list(fdb.PLACES)[-1], 'other', 'the catch-all stays last')
+        self.assertTrue(all(country in fdb.PLACES['eu'][0] for country in ('Norway', 'Iceland', 'Liechtenstein')), 'the GDPR applies in the whole EEA')
+        swiss = self.sent_request('switzerland')
+        for words in ('Federal Act on Data Protection', 'Article 30 paragraph 2 letter b', 'Article 32 paragraph 2', 'Article 25 paragraph 6', 'within 30 days', 'Article 3'):
+            self.assertIn(words, swiss['body'])
+        self.assertNotIn('General Data Protection Regulation', swiss['body'], 'Swiss law is the FADP, not the GDPR')
+        self.assertIn('edoeb.admin.ch/en/report-form-data-subjects', fdb.REGULATOR['fadp'][1])
+        mexico = self.sent_request('mexico')
+        for words in ('Article 24', 'Article 7', 'twenty business days', 'fifteen business days', 'Article 34', 'Article 28'):
+            self.assertIn(words, mexico['body'])
+        self.assertNotRegex(mexico['body'], r'\b(20|twenty|15|fifteen) days', 'the law counts business days (Article 2), so the letter never says plain days')
+        self.assertNotRegex(mexico['body'].lower(), r'attach|enclos|copy of my (id|passport)', 'the letter offers no identity document; the company has to ask')
+        self.assertNotIn('INAI', mexico['body'], 'the 2025 law gave the INAI\'s role to the Secretaría')
+        self.assertNotIn('General Data Protection Regulation', mexico['body'])
+        fdb.read_reply(self.state, mexico['ref'], 'Your request has been denied.')
+        notice = fdb.read_reply(self.state, mexico['ref'], 'Your request has been denied.')['answer']
+        self.assertIn('Secretaría Anticorrupción y Buen Gobierno', notice['body'])
+        self.assertEqual((fdb.DEADLINE_DAYS['fadp'], fdb.DEADLINE_DAYS['lfpdppp']), (30, 30))
+
+    def test_south_africa_and_japan_quote_the_rights_they_have_and_no_deadline_their_law_does_not_set(self):
+        self.assertEqual((fdb.PLACES['south_africa'], fdb.PLACES['japan']), (('South Africa', 'popia'), ('Japan', 'appi')))
+        self.assertEqual(list(fdb.PLACES)[-1], 'other', 'the catch-all stays last')
+        south_africa = self.sent_request('south_africa')
+        for words in ('Protection of Personal Information Act, 2013', 'section 11(3)(b)', 'section 11(4)', 'section 11(2)(b)', 'section 24(1)', 'as soon as reasonably practicable'):
+            self.assertIn(words, south_africa['body'])
+        japan = self.sent_request('japan')
+        for words in ('Act No. 57 of 2003', 'Article 27, paragraph (2)', 'Article 35, paragraph (5)', 'without delay', 'Article 37'):
+            self.assertIn(words, japan['body'])
+        for body in (south_africa['body'], japan['body']):
+            self.assertNotRegex(body, r'within (one month|\d+ days)', 'neither law fixes a number of days, so neither letter claims one')
+            self.assertNotIn('General Data Protection Regulation', body)
+        self.assertIn('eservices.inforegulator.org.za', fdb.REGULATOR['popia'][1])
+        self.assertIn('two weeks', fdb.REGULATOR['appi'][1], 'Article 39: a court case can start two weeks after the request arrives')
 
     def test_a_californian_is_told_about_the_states_own_service(self):
         answers = iter(['Avery Exampleton', 'avery@example.com', '', '', '', '', '1'])

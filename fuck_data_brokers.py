@@ -25,6 +25,7 @@ import argparse
 import csv
 import email
 import email.policy
+import email.utils
 import getpass
 import html
 import imaplib
@@ -55,17 +56,23 @@ PLACES = {
     'us_other': ('Another US state', 'us_other'),
     'quebec': ('Quebec', 'quebec'),
     'canada_other': ('Canada, outside Quebec', 'pipeda'),
-    'eu': ('European Union', 'gdpr'),
+    'eu': ('European Union, Norway, Iceland or Liechtenstein', 'gdpr'),  # the GDPR applies in all of the EEA
     'uk': ('United Kingdom', 'uk_gdpr'),
     'brazil': ('Brazil', 'lgpd'),
     'australia': ('Australia', 'au_privacy'),
+    'switzerland': ('Switzerland', 'fadp'),
+    'mexico': ('Mexico', 'lfpdppp'),
+    'south_africa': ('South Africa', 'popia'),
+    'japan': ('Japan', 'appi'),
     'other': ('Anywhere else', 'policy'),
 }
 
 # Days a broker gets before you chase it.
 # For Brazil and for requests under a broker's own policy no law fixes the time; 30 days is how long this tool waits.
 # Australia's APP 7.7 says "a reasonable period"; the OAIC's guidance says generally 30 days.
-DEADLINE_DAYS = {'ccpa': 45, 'us_other': 45, 'pipeda': 30, 'quebec': 30, 'gdpr': 30, 'uk_gdpr': 30, 'lgpd': 30, 'au_privacy': 30, 'policy': 30}
+# Switzerland: FADP Article 25(7), in general 30 days. Mexico: twenty business days (LFPDPPP Articles 2 and 31); the tool waits 30.
+# South Africa: "as soon as reasonably practicable" (POPIA section 24(2)). Japan: "without delay" (APPI Article 35(7)); the tool waits 30 for both.
+DEADLINE_DAYS = {'ccpa': 45, 'us_other': 45, 'pipeda': 30, 'quebec': 30, 'gdpr': 30, 'uk_gdpr': 30, 'lgpd': 30, 'au_privacy': 30, 'fadp': 30, 'lfpdppp': 30, 'popia': 30, 'appi': 30, 'policy': 30}
 
 LAW_NAME = {
     'ccpa': 'California Consumer Privacy Act deletion and opt-out request',
@@ -76,6 +83,10 @@ LAW_NAME = {
     'uk_gdpr': 'UK GDPR Article 17 erasure and Article 21 objection',
     'lgpd': 'LGPD Article 18 elimination and objection request',
     'au_privacy': 'Privacy Act 1988 direct marketing opt-out and destruction request',
+    'fadp': 'Swiss FADP objection, deletion and access request',
+    'lfpdppp': 'LFPDPPP Article 24 cancellation request and withdrawal of consent',
+    'popia': 'POPIA section 11 objection and section 24 deletion request',
+    'appi': 'APPI request to stop third-party provision and delete (Articles 27 and 35)',
     'policy': 'Deletion request under your privacy policy',
 }
 
@@ -88,6 +99,10 @@ LAW_TEXT = {
     'uk_gdpr': 'Under Article 17(1) of the UK General Data Protection Regulation and the Data Protection Act 2018, I request erasure of the personal data you hold about me, and under Article 21 I object to further processing, including for direct marketing. A response is required within one month of receipt.',
     'lgpd': 'Under Article 18 of Brazil\'s General Data Protection Law (LGPD, Law No. 13,709/2018), I request the anonymization, blocking or elimination of my personal data that is unnecessary, excessive or processed in non-compliance with the Law (item IV), and the elimination of any personal data processed with my consent (item VI). I revoke any such consent (item IX). I also request information on the public and private entities with which you have shared my data (item VII). Under paragraph 2 of Article 18, I object to any processing carried out without my consent that does not comply with the Law. Under paragraph 4, if you cannot act on this at once, please reply stating that you are not the processing agent and naming that agent where possible, or giving the reasons of fact or law that prevent you.',
     'au_privacy': 'Under Australian Privacy Principle 7.6 in Schedule 1 of the Privacy Act 1988 (Cth), I request that you send me no direct marketing communications, that you not use or disclose my personal information to facilitate direct marketing by other organisations, and that you tell me the source of my personal information. APP 7.7 requires you to do this free of charge and within a reasonable period, which the Office of the Australian Information Commissioner generally treats as 30 days. I withdraw any consent I may have given to the collection, use or disclosure of my personal information, including its disclosure for a benefit, service or advantage (section 6D(4)). If, once this request takes effect, you no longer need my personal information for any purpose permitted by the Australian Privacy Principles, APP 11.2 requires you to take reasonable steps to destroy it or ensure it is de-identified; I ask you to do so and to confirm in writing. If you carry on business in Australia, the Act applies to you wherever you hold my information (section 5B).',
+    'fadp': 'Under the Swiss Federal Act on Data Protection (FADP), I expressly object to any further processing of my personal data, including its disclosure to third parties and its use for marketing. Processing personal data against the express wishes of the person concerned breaches their personality rights (Article 30 paragraph 2 letter b), and Article 32 paragraph 2 allows such processing and disclosure to be prohibited and the data to be deleted. I ask you to delete my personal data, stop disclosing it, and tell those to whom you disclosed it (Article 32 paragraph 4). Under Article 25 I also ask what personal data you hold about me and where it came from; Article 25 paragraph 6 makes this free of charge, and paragraph 7 says it is in general provided within 30 days. The Act applies to circumstances that have an effect in Switzerland, even if they were initiated abroad (Article 3).',
+    'lfpdppp': 'Under Article 24 of Mexico\'s Federal Law on the Protection of Personal Data Held by Private Parties (LFPDPPP), I request the cancellation of my personal data from your files, records and systems, and that you inform any third party to which you transmitted it, so that it cancels it too. I revoke any consent I gave to the processing of my personal data (Article 7). Article 31 requires you to communicate your decision within twenty business days of receiving this request and, if it is granted, to carry it out within the following fifteen business days; Article 34 makes this free of charge. If you need proof of my identity under Article 28, reply and say exactly what you need.',
+    'popia': 'Under section 11(3)(b) of South Africa\'s Protection of Personal Information Act, 2013 (POPIA), I object to the processing of my personal information for purposes of direct marketing; once I object, section 11(4) says you may no longer process it. I withdraw any consent I gave to its processing (section 11(2)(b)). Under section 24(1) I request that you delete personal information about me that is irrelevant, excessive, out of date or obtained unlawfully, and destroy or delete any record of it that you are no longer authorised to retain; section 24(2) requires you to act as soon as reasonably practicable. If you require the prescribed form for this request, send it to me.',
+    'appi': 'Under Japan\'s Act on the Protection of Personal Information (Act No. 57 of 2003), I request that you stop providing personal data that identifies me to any third party; if you provide it under Article 27, paragraph (2), you have undertaken to stop at my request. Under Article 35, paragraph (5), I also request that you cease to use and delete the personal data you hold about me, because its handling is likely to harm my rights and interests. Article 35, paragraph (7) requires you to tell me without delay what you have done or decided. If you have set a method for receiving requests under Article 37, tell me what it is.',
     'policy': 'Under your privacy policy and any privacy law that applies where I live, I request that you delete the personal information you hold about me, stop publishing it, and confirm the action taken or the reason it is declined.',
 }
 
@@ -100,6 +115,10 @@ REGULATOR = {
     'gdpr': ('your national data protection authority', 'GDPR Article 77 gives you the right to complain to the data protection authority of the country where you live or work. Every authority and its contact details are listed at https://www.edpb.europa.eu/about-edpb/about-edpb/members_en'),
     'lgpd': ('the Autoridade Nacional de Proteção de Dados (ANPD)', 'Read https://www.gov.br/anpd/pt-br/canais_atendimento/cidadao-titular-de-dados/denuncia-peticao-de-titular-referente-lgpd . A petition has to name you and include proof that you asked the company first; your letter is that proof. It is filed with a gov.br login. The ANPD says it usually does not reply to each person.'),
     'au_privacy': ('the Office of the Australian Information Commissioner (OAIC)', 'Complain to the company first (your letter is that complaint) and give it 30 days to respond. Then lodge a written complaint at https://www.oaic.gov.au/privacy/privacy-complaints/lodge-a-privacy-complaint-with-us . Name the company, say what happened and when, attach your request and their replies, and say what outcome you want. If the online form does not work, email the downloadable form to oaicintake@oaic.gov.au .'),
+    'fadp': ('the Federal Data Protection and Information Commissioner (FDPIC)', 'Report it with the form for data subjects at https://www.edoeb.admin.ch/en/report-form-data-subjects once the company has not answered within a month, or answered incompletely and did not fix it when you said so. Do not send a copy of your ID. The FDPIC may remind the company of its duties or open an investigation (Article 49) and tells you what it did. It does not decide your own claim: that goes to a civil court (Article 32), and the FDPIC says court fees are waived there.'),
+    'lfpdppp': ('the Secretaría Anticorrupción y Buen Gobierno', 'Under Articles 40 and 41 of the LFPDPPP you file a "solicitud de protección de datos" with the Secretaría within fifteen business days of the company\'s answer or, if it never answered, once its twenty business days have passed. It may be written freely: give your name, an address for notices, the company and what it did, and attach your request and any answer. The Secretaría is at https://www.gob.mx/buengobierno ; no online form for this was found there in November 2026.'),
+    'popia': ('the Information Regulator', 'Register on its eService Portal and lodge the complaint there: https://eservices.inforegulator.org.za/complaints/default.aspx . Its complaints page lists a failure to respond to a POPIA rights request, such as deletion or objection, as something you can report: https://inforegulator.org.za/complaints/ . A complaint must be in writing (section 75); attach your request and any reply.'),
+    'appi': ('the Personal Information Protection Commission (PPC)', 'Its consultation line takes complaints about how a business handles personal information, by phone and in Japanese, and gives advice from its guidelines; it does not rule on whether the law was broken: https://www.ppc.go.jp/personalinfo/pipldial/ . Under Article 39 you may sue once two weeks have passed since your request arrived, or at once if it was refused.'),
     'us_other': ('your state attorney general', 'Most US state privacy laws are enforced by the state attorney general. Search for your state attorney general\'s consumer complaint form.'),
     'policy': ('', 'No privacy law backs this request, so there is no regulator to complain to. The broker was asked nicely and said no. Classy.'),
 }
@@ -368,11 +387,12 @@ def corrections():
 def usable(brokers):
     """One entry per company. An address in "dead" (more_brokers.json) cannot receive mail, or answers that it is not read
     for privacy requests: the company keeps the address another registry lists for it, or none, and then its form is the way in.
-    A company left with no address takes the one in "found", read on its own pages; a registry address that works always wins."""
+    A company left with no address takes the one in "found", read on its own pages; a registry address that works always wins.
+    A registrant in "left_out" is not written to: it has closed, or its own pages show a business that does not trade people's data."""
     fixes = corrections()
     dead, found = {a.lower() for a in fixes.get('dead', {})}, fixes.get('found', {})
     alive = lambda key: next((b['email'] for b in brokers.values() if b.get('same_as') == key and b.get('email', '').lower() not in dead), '')
-    out = {key: {k: alive(key) if k == 'email' and str(v).lower() in dead else v for k, v in broker.items() if k != 'same_as'} for key, broker in brokers.items() if not broker.get('same_as')}
+    out = {key: {k: alive(key) if k == 'email' and str(v).lower() in dead else v for k, v in broker.items() if k != 'same_as'} for key, broker in brokers.items() if not broker.get('same_as') and key not in fixes.get('left_out', {})}
     for key, fix in found.items():
         email = clean_email(fix.get('email'))
         if key in out and not out[key].get('email') and email and email not in dead:
@@ -472,7 +492,7 @@ def first_letter(profile, broker, law, ref, everything=None):
 def reminder_letter(profile, broker, law, request):
     return 'Re: ' + request['subject'], '\n\n'.join([
         'To the privacy contact at ' + broker['name'] + ',',
-        'I sent you a privacy request on ' + day(request['sent_at']) + ' (reference ' + request['ref'] + '). That was ' + str(max(1, (now() - request['sent_at']) // DAY)) + ' days ago and I have no answer.',
+        'I sent you a privacy request on ' + day(request['sent_at']) + ' (reference ' + request['ref'] + '). That was ' + str(max(1, (now() - request['sent_at']) // DAY)) + ' days ago' + (' and I have no answer.' if request['state'] == 'sent' else ', and you have not confirmed that it was carried out.'),
         'Please act on it now and confirm the action taken and the date, or state the specific reason any part is declined. If you hold no record matching the details in that request, a reply saying so settles it.',
         profile['name'],
     ])
@@ -517,7 +537,7 @@ FREE_MAIL = {'gmail.com': 'smtp.gmail.com', 'googlemail.com': 'smtp.gmail.com', 
              'live.com': 'smtp-mail.outlook.com', 'yahoo.com': 'smtp.mail.yahoo.com', 'icloud.com': 'smtp.mail.me.com', 'me.com': 'smtp.mail.me.com'}
 SMTP_HELP = ('Sending from here uses your own free mailbox. Create an "app password" in your email account\'s security settings '
              '(the provider needs two-step sign-in turned on first), then run "send" and paste it when asked. It is never saved. '
-             'For a provider this tool does not know, set FDB_SMTP_HOST. No app password? Use the send page instead; it needs nothing.')
+             'For a provider this tool does not know, set FDB_SMTP_HOST (and FDB_SMTP_PORT=465 if it only takes encrypted connections there). No app password? Use the send page instead; it needs nothing.')
 
 
 def smtp_host(profile):
@@ -539,10 +559,10 @@ def gmail_link(to, subject, body):
 
 
 def unsent(state):
-    """Every email waiting to go: first letters, then answers, reminders and final notices."""
-    items = [{'ref': r['ref'], 'label': 'request', 'to': state['brokers'][r['broker']]['email'], 'subject': r['subject'], 'body': r['body'], 'broker': state['brokers'][r['broker']]['name']}
-             for r in state['requests'].values() if r['state'] == 'draft' and r.get('via') != 'form']
-    return items + [dict(item, broker=state['brokers'][state['requests'][item['ref']]['broker']]['name']) for item in state.get('mail', []) if item['ref'] in state['requests']]
+    """Every email waiting to go (first letters, then follow-ups), each to the address the broker list has now: a dead one is never used again."""
+    items = [{'ref': r['ref'], 'label': 'request', 'subject': r['subject'], 'body': r['body']} for r in state['requests'].values() if r['state'] == 'draft' and r.get('via') != 'form']
+    broker = lambda item: state['brokers'][state['requests'][item['ref']]['broker']]
+    return [dict(item, to=broker(item)['email'], broker=broker(item)['name']) for item in items + [m for m in state.get('mail', []) if m['ref'] in state['requests']]]
 
 
 def write_send_page(state):
@@ -606,21 +626,32 @@ def mail_link(to, subject, body):
     return 'mailto:' + urllib.parse.quote(to) + '?subject=' + urllib.parse.quote(subject), True
 
 
-def smtp_send(profile, items, password=None, sent=lambda item: None):
+def smtp_send(profile, items, password=None, sent=lambda item, bounced=False: None):
     """Send through your own mailbox. The password is read from the environment or asked for, and never saved.
     The connection is encrypted and the server's identity is checked before the password is given.
-    `sent` is called after each email the server accepts, so a failure half way never causes a second copy."""
+    `sent` is called after each email the server accepts, so a failure half way never causes a second copy,
+    and with bounced=True for one whose address the server says does not exist; the rest still go."""
     if not smtp_host(profile):
         raise Oops(SMTP_HELP)
     host, port = smtp_host(profile), int(os.environ.get('FDB_SMTP_PORT') or 587)
-    with smtplib.SMTP(host, port, local_hostname='localhost', timeout=60) as server:  # your computer's name is never given; outlook.com also refuses some names
-        server.starttls(context=ssl.create_default_context())
+    context, implicit = ssl.create_default_context(), port == 465 or os.environ.get('FDB_SMTP_SSL') == '1'  # 465 is encrypted from the first byte (SMTPS); 587 upgrades with STARTTLS
+    with (smtplib.SMTP_SSL(host, port, local_hostname='localhost', timeout=60, context=context) if implicit
+          else smtplib.SMTP(host, port, local_hostname='localhost', timeout=60)) as server:  # your computer's name is never given; outlook.com also refuses some names
+        if not implicit:
+            server.starttls(context=context)
         server.login(os.environ.get('FDB_SMTP_USER') or profile['email'], password or os.environ.get('FDB_SMTP_PASS') or '')
         for number, item in enumerate(items):
             if number:
                 time.sleep(2)  # no need to look like the spammers we are writing to
-            server.send_message(make_email(profile, item['to'], item['subject'], item['body']))
-            sent(item)
+            message = make_email(profile, item['to'], item['subject'], item['body'])
+            # A mail app adds these to a draft; sent from here they are ours to add. Without them mail is spam or refused.
+            # The Message-ID uses the sender's own domain, so the computer's name is never given.
+            message['Date'], message['Message-ID'] = email.utils.formatdate(), email.utils.make_msgid(domain=profile['email'].rsplit('@', 1)[-1])
+            try:
+                server.send_message(message)
+                sent(item)
+            except smtplib.SMTPRecipientsRefused:
+                sent(item, bounced=True)
 
 
 # ---------------------------------------------------------------- the work
@@ -736,7 +767,7 @@ def write_forms_page(state):
 
 def queue(state, profile, broker, ref, label, subject, body):
     """Put a follow-up email in the queue and write it as a draft file too."""
-    state.setdefault('mail', []).append({'ref': ref, 'label': label, 'to': broker['email'], 'subject': subject, 'body': body})
+    state.setdefault('mail', []).append({'ref': ref, 'label': label, 'subject': subject, 'body': body})
     return write_draft(profile, broker['email'], subject, body, ref, label)
 
 
@@ -755,18 +786,24 @@ def mark_sent(state, refs):
 
 def send_all(state, limit=20, password=None):
     """Send what is waiting: follow-ups first, then first letters, up to the limit. Each one is recorded the moment
-    the mail server accepts it and the record is saved, so stopping half way never sends anything twice."""
+    the mail server accepts it and the record is saved, so stopping half way never sends anything twice.
+    An address the server refuses is a bounce, as if they had written back, and never holds up the rest."""
     profile = need_profile(state)
     items, done = unsent(state), []
     items = [i for i in items if i['label'] != 'request'] + [i for i in items if i['label'] == 'request'][:limit]
 
-    def accepted(item):
-        if item['label'] == 'request':
+    def accepted(item, bounced=False):
+        request = state['requests'][item['ref']]
+        if bounced:  # as a bounce reply: their form if they have one, otherwise the address is dead
+            state['mail'] = [m for m in state.get('mail', []) if m['ref'] != item['ref']]
+            request.update(state='form', via='form', body=form_text(profile, request['law'], item['ref'])) if form_url(state['brokers'][request['broker']]) else request.update(state='bounced')
+            log(request, 'Bounced: ' + item['to'] + ' does not exist.')
+        elif item['label'] == 'request':
             mark_sent(state, [item['ref']])
         else:
             state['mail'] = [m for m in state.get('mail', []) if not (m['ref'] == item['ref'] and m['label'] == item['label'])]
-            log(state['requests'][item['ref']], item['label'].replace('-', ' ').replace('_', ' ').capitalize() + ' sent.')
-        done.append(item['ref'] + (' (' + item['label'] + ')' if item['label'] != 'request' else ''))
+            log(request, item['label'].replace('-', ' ').replace('_', ' ').capitalize() + ' sent.')
+        done.append(item['ref'] + (' (bounced: ' + item['to'] + ' does not exist)' if bounced else ' (' + item['label'] + ')' if item['label'] != 'request' else ''))
         save(state)
 
     try:
@@ -814,10 +851,9 @@ MEANING = {
 NOT_NEEDED = r'\b(?:(?:do|does|did) not|don\'?t|doesn\'?t|no) need to\b[^.!?;]*'
 # "We will write once all actions have been completed" is not done; "after review, it has been deleted" still is.
 NOT_YET = r'\b(?:once|when|after|until|as soon as|if)\b[^,.!?;]*'
-# "We will be in touch if we need any additional information" is not a request for more details, and neither is
-# "if you require further details regarding the type of request, see our page".
-# It stops at "please" or "we": "if you would like us to proceed please provide more details" still asks for them.
-IF_WE_NEED = r'\bif (?:we|they|our team|you) (?:need|require|want|would like)s?\b(?:(?!\b(?:please|we)\b)[^,.!?;])*'
+# "We will be in touch if we need any additional information" is not a request for more details,
+# and nor is "if you require further details ... please visit our privacy policy": that offers details and points to a page.
+IF_WE_NEED = r'\bif (?:we|they|our team) (?:need|require)s?\b[^,.!?;]*|\b(?:if you (?:need|require|want)|for) (?:any )?(?:additional|more|further) (?:information|details)\b[^.!?;]*?\b(?:see|visit|refer|consult|click|go to)\b'
 SET_ASIDE = {'done': NOT_YET, 'wants_details': IF_WE_NEED}
 
 
@@ -1055,7 +1091,7 @@ def chase(state):
             continue
         regulator, how = REGULATOR[request['law']]
         why = ('refused twice and ignored the final notice' if 'final_notice' in request['answers'] and request.get('notice_due', 0) < now() and request['state'] not in ('done', 'no_record') else
-               'never answered, even after a reminder' if waiting and request.get('reminded') and request['reminded'] + SILENCE_DAYS * DAY < now() else WALL_WHY if request['state'] == 'id_wall' else '')
+               ('never answered' if request['state'] == 'sent' else 'did not carry it out') + ', even after a reminder' if waiting and request.get('reminded') and request['reminded'] + SILENCE_DAYS * DAY < now() else WALL_WHY if request['state'] == 'id_wall' else '')
         if why and regulator:
             out['complaints'].append({'ref': request['ref'], 'broker': broker['name'], 'why': why, 'regulator': regulator, 'how': how,
                                       'include': 'A screenshot of the form demanding the document, and the address of that page.' if why == WALL_WHY else
@@ -1289,7 +1325,7 @@ def do_letters(state, limit=20, match=None, everything=False):
     if everything and made:
         print('\nYou asked for everything. A platform that gets one of these letters is asked to close your account and delete all of it. Download your data first: run "apps".')
     if not made:
-        print('\nNo new letters to write. Either everyone ' + ('matching "' + match + '" ' if match else '') + 'has been asked, or you have no brokers yet (run "brokers").')
+        print('\nNo new letters to write. Everyone ' + ('matching "' + match + '" ' if match else '') + 'has been asked, publishes no email address (see "forms", or "apps" for a platform), or you have no brokers yet (run "brokers").')
         return
     print('\nEach letter gives the broker your name, your email address' + ('es' if need_profile(state).get('email2') else '') + ' and your city. Nothing else.')
     print('\nWrote ' + str(len(made)) + ' letters. Drafts are in ' + str(home() / 'outbox') + '\n')
@@ -1459,7 +1495,7 @@ def do_noid(state, ref):
 def do_auto(state, limit, send, read):
     done = routine(state, limit, send, read)
     for label, value, page in [('Brokers new to the list: ', done['new_brokers'], None), ('Letters written:         ', done['letters_written'], None), ('Reminders written:       ', done['reminders_written'], None),
-                               ('Sent:                    ', len(done['sent']), None), ('Waiting for you to send: ', done['waiting_to_send'], 'send_page'), ('Forms waiting for you:   ', done['forms_waiting'], 'forms_page')]:
+                               ('Sent:                    ', sum('(bounced' not in s for s in done['sent']), None), ('Waiting for you to send: ', done['waiting_to_send'], 'send_page'), ('Forms waiting for you:   ', done['forms_waiting'], 'forms_page')]:
         print(label + str(value) + ('   ' + done[page] if page and value else ''))
     if done['complaints_ready']:
         print('Brokers to complain about: ' + str(done['complaints_ready']) + '   run "chase" to see where')
