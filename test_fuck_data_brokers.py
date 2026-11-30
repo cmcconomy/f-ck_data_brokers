@@ -42,6 +42,16 @@ TEXAS = (
 
 
 
+def imap_heads(box, numbers, arrived=None, blank=b''):
+    """What a mail server answers to a fetch of INTERNALDATE and a few header lines for a set of messages."""
+    items = [b'9 (FLAGS (\\Seen))']  # servers may slip another message's flag change in first (issue #21)
+    for number in numbers.split(b','):
+        head = re.split(rb'\r?\n\r?\n', box[number] or blank, maxsplit=1)[0] + b'\r\n\r\n'
+        stamp = fdb.imaplib.Time2Internaldate((arrived or {}).get(number, fdb.now())).encode()
+        items += [(number + b' (INTERNALDATE ' + stamp + b' BODY[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)] {' + str(len(head)).encode() + b'}', head), b')']
+    return 'OK', items
+
+
 class Case(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
@@ -338,10 +348,12 @@ class Case(unittest.TestCase):
 
             def search(self, charset, *criteria):
                 calls.append(('search',) + criteria)
-                return 'OK', [b' '.join(sorted(box)) if criteria == ('SUBJECT', '"' + ref + '"') else b'']
+                return 'OK', [b' '.join(sorted(box))]
 
             def fetch(self, number, what):
                 calls.append(('fetch', what))
+                if what.startswith('(INTERNALDATE'):
+                    return imap_heads(box, number, blank=('Subject: Re: ' + request['subject']).encode())
                 # Servers may slip another message's flag change in first, or send no body at all (issue #21).
                 return 'OK', [b'9 (FLAGS (\\Seen))', (b'x', box[number]), b')'] if box[number] else [number + b' (BODY[] NIL)']
 
@@ -358,10 +370,11 @@ class Case(unittest.TestCase):
         self.assertIn('somewhere-else.example', found[1]['meaning'])
         # It only looks: the folder is opened read-only, messages are peeked at, and only its own references are searched for.
         self.assertIn(('select', 'INBOX', True), calls)
-        self.assertEqual({call[1] for call in calls if call[0] == 'fetch'}, {'(BODY.PEEK[])'})
+        self.assertEqual({call[1] for call in calls if call[0] == 'fetch'}, {'(INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)])', '(BODY.PEEK[])'})
         since = fdb.imap_day(request['sent_at'])
-        self.assertEqual({call[1:] for call in calls if call[0] == 'search'}, {('SUBJECT', '"' + ref + '"'), ('SINCE', since, 'OR', 'FROM', '"mailer-daemon"', 'FROM', '"postmaster"'), ('FROM', '"@' + domain + '"', 'SINCE', since)},
-                         'only its own references, bounces and the broker\'s own domain are searched for; a letter that was never sent is not')
+        self.assertEqual([call[1:] for call in calls if call[0] == 'search'], [('SINCE', since)], 'one search a look, for mail since the first letter; the matching is done here')
+        self.assertNotIn(b'my own letter', b''.join(str(call).encode() for call in calls))
+        self.assertEqual(sum(1 for call in calls if call == ('fetch', '(BODY.PEEK[])')), 3, 'only the matches are downloaded, and not your own letter')
         self.assertTrue(all(call[2] for call in calls if call[0] == 'connect'))
         self.assertNotIn(draft['ref'], str(calls))
         # A second look reads nothing twice.
@@ -406,8 +419,16 @@ class Case(unittest.TestCase):
         old['From'], old['Subject'], old['Message-ID'] = 'Mail Delivery Subsystem <mailer-daemon@mail.example.com>', 'Delivery Status Notification (Failure)', '<old-bounce@example.com>'
         old.set_content("Address not found. Your message wasn't delivered to privacy@broker4.example.com because the domain couldn't be found.")
         old.add_attachment('From: x\nTo: privacy@broker4.example.com\nSubject: ' + made['b-4']['subject'] + '\n', subtype='rfc822-headers')
-        box = {b'5': bytes(outlook), b'6': bytes(old), b'7': bytes(bounce), b'8': bytes(reply), b'9': bytes(receipt), b'10': delay}
-        searched = []
+        # Mail from a domain two open requests share, from a free mail domain, or from before the letter, names nobody.
+        shared_domain, free, early = EmailMessage(), EmailMessage(), EmailMessage()
+        for message, sender, ident in ((shared_domain, 'news@broker1.example.com', '<shared@example.com>'), (free, 'brokerfive@freemail.example.com', '<free@example.com>'),
+                                       (early, 'privacy@broker3.example.com', '<early@example.com>')):
+            message['From'], message['Subject'], message['Message-ID'] = sender, 'Your data has been deleted', ident
+            message.set_content('Your data has been deleted.')
+        box = {b'5': bytes(outlook), b'6': bytes(old), b'7': bytes(bounce), b'8': bytes(reply), b'9': bytes(receipt), b'10': delay,
+               b'11': bytes(shared_domain), b'12': bytes(free), b'13': bytes(early)}
+        arrived = {b'13': dead['sent_at'] - 3 * fdb.DAY}  # a server's search by day can still return it
+        searched, fetched = [], []
 
         class Mailbox:
             def __init__(self, host, ssl_context=None):
@@ -427,12 +448,11 @@ class Case(unittest.TestCase):
 
             def search(self, charset, *criteria):
                 searched.append(criteria)
-                since = fdb.imap_day(dead['sent_at'])
-                hits = {('SUBJECT', '"' + made['b-4']['ref'] + '"'): b'5', ('SINCE', since, 'OR', 'FROM', '"mailer-daemon"', 'FROM', '"postmaster"'): b'6 7 10', ('FROM', '"@broker3.example.com"', 'SINCE', since): b'8 9'}
-                return 'OK', [hits.get(criteria, b'')]
+                return 'OK', [b' '.join(sorted(box, key=int)) if criteria == ('SINCE', fdb.imap_day(dead['sent_at'])) else b'']
 
             def fetch(self, number, what):
-                return 'OK', [(b'x', box[number]), b')']
+                fetched.append(number)
+                return imap_heads(box, number, arrived) if what.startswith('(INTERNALDATE') else ('OK', [(b'x', box[number]), b')'])
 
         os.environ['FDB_IMAP_HOST'] = 'imap.example.com'
         self.addCleanup(os.environ.pop, 'FDB_IMAP_HOST', None)
@@ -440,13 +460,13 @@ class Case(unittest.TestCase):
         shared.start()
         self.addCleanup(shared.stop)
         found = fdb.inbox(self.state, 'app-password-for-test', Mailbox)
-        self.assertEqual([(item['ref'], item['kind']) for item in found], [(dead['ref'], 'bounced'), (quiet['ref'], 'delayed'), (quiet['ref'], 'wants_id'), (quiet['ref'], 'unconfirmed')])
+        self.assertEqual([(item['ref'], item['kind']) for item in found], [(dead['ref'], 'bounced'), (quiet['ref'], 'wants_id'), (quiet['ref'], 'unconfirmed'), (quiet['ref'], 'delayed')])
         self.assertEqual(dead['state'], 'bounced', 'the bounce is matched by the copy of the letter it carries')
-        self.assertIn('I do not agree to send one', found[2]['answer']['body'], 'the reply that names the request only in its quote is answered like any other')
-        self.assertEqual((found[3]['reads_as'], found[3]['answer']), ('done', None))
+        self.assertIn('I do not agree to send one', found[1]['answer']['body'], 'the reply that names the request only in its quote is answered like any other')
+        self.assertEqual((found[2]['reads_as'], found[2]['answer']), ('done', None))
         self.assertNotIn(quiet['state'], ('done', 'bounced'), 'neither the delay nor the receipt closed the request')
-        domains = {c[1] for c in searched if c[0] == 'FROM'}
-        self.assertEqual(domains, {'"@broker2.example.com"', '"@broker3.example.com"'}, 'two open requests share broker1.example.com and a free mail domain names nobody, so neither is searched by sender')
+        self.assertFalse({b'11', b'12', b'13'} & set(fetched[1:]), 'a shared domain, a free mail domain and mail from before the letter are not downloaded')
+        self.assertEqual(len(searched), 1)
         self.assertEqual(fdb.inbox(self.state, 'app-password-for-test', Mailbox), [], 'nothing is read twice')
         self.assertNotIn(made['b-4']['state'], ('bounced', 'form'), 'the old bounce left the corrected letter alone')
         self.assertEqual(fdb.imap_day(fdb.DAY), '01-Jan-1970', 'a server dates mail in its own timezone, so the search starts a day early')

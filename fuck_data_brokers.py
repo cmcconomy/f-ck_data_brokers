@@ -975,9 +975,10 @@ CLOSED = ('done', 'no_record', 'refused', 'bounced')
 def inbox(state, password=None, connect=imaplib.IMAP4_SSL):
     """Read the brokers' replies straight from your own mailbox, the way a mail app does: this computer to your
     provider, nobody in between. It only looks, it changes nothing there, and it asks only for mail about your requests:
-    mail whose subject carries one of your references; and, from the day the letter went out, bounces, whose copy of your
-    letter carries one, and mail from the domain of a broker with an open request, when no other open request shares that
-    domain, since many brokers write back without the reference. A reply is acted on only when it comes from the broker's
+    mail whose subject carries one of your references, bounces, whose copy of your letter carries one, and mail from the
+    domain of a broker with an open request, when no other open request shares that domain, since many brokers write
+    back without the reference; all of it from the day the letter went out. It asks the server once for the list and
+    once for the senders and subjects, and downloads only the messages it reads. A reply is acted on only when it comes from the broker's
     own mail domain and names the request, or is a bounce that names the address the letter goes to now and says the
     letter failed. Mail from the broker's domain that does not name the request, such as a receipt from a company you
     are also a customer of, is listed for you to read and changes nothing."""
@@ -993,22 +994,31 @@ def inbox(state, password=None, connect=imaplib.IMAP4_SSL):
         with connect(host, ssl_context=ssl.create_default_context()) as box:
             box.login(os.environ.get('FDB_SMTP_USER') or profile['email'], password or os.environ.get('FDB_SMTP_PASS') or '')
             box.select('INBOX', readonly=True)
-            numbers = lambda *criteria: (box.search(None, *criteria)[1][0] or b'').split()
-            # Most precise first: a message found twice is read for the first request that found it.
-            wanted = [(ref, number, 'subject') for ref in sent for number in numbers('SUBJECT', '"' + ref + '"')]
-            # Mail that has no reference to go by is asked for only from the day the letter went out: a broker can be a
-            # company you also hear from for other reasons, and a statement from last year is not an answer.
-            if sent:
-                wanted += [(None, number, 'bounce') for number in numbers('SINCE', imap_day(min(r['sent_at'] for r in sent.values())), 'OR', 'FROM', '"mailer-daemon"', 'FROM', '"postmaster"')]
-            wanted += [(refs[0], number, 'domain') for domain, refs in sorted(domains.items()) if len(refs) == 1 for number in numbers('FROM', '"@' + domain + '"', 'SINCE', imap_day(sent[refs[0]]['sent_at']))]
-            done = set()
+            # One search for everything since the first letter went out, and three header lines of each; the matching is
+            # done here. Two requests to the server however many letters are out, and a message read before is not
+            # downloaded again. Nothing that came before a letter is an answer to it.
+            first = min((r['sent_at'] for r in sent.values()), default=0)
+            numbers = (box.search(None, 'SINCE', imap_day(first))[1][0] or b'').split() if sent else []
+            wanted = []
+            for start in range(0, len(numbers), 500):
+                for item in box.fetch(b','.join(numbers[start:start + 500]), '(INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)])')[1]:
+                    if not isinstance(item, tuple):  # a server may slip another message's flag change in
+                        continue
+                    head, arrived = email.message_from_bytes(item[1], policy=email.policy.default), imaplib.Internaldate2tuple(item[0])
+                    sender, number = clean_email(head['From']), item[0].split()[0]
+                    if str(head['Message-ID']) in seen or sender in mine:
+                        continue
+                    # Most precise first: a reference in the subject, then a bounce, whose copy of the letter carries one,
+                    # then the domain of a broker with an open request that no other open request shares, since many
+                    # brokers write back without the reference, from the day before its letter went out.
+                    ref = next((r for r in re.findall(r'req-[0-9a-f]{8}', str(head['Subject']).lower()) if r in sent), None)
+                    refs = [r for r in domains.get(sender.split('@')[-1], []) if not arrived or time.mktime(arrived) >= sent[r]['sent_at'] - DAY]
+                    if ref or sender.split('@')[0] in ('mailer-daemon', 'postmaster') or len(refs) == 1:
+                        wanted.append((ref, number, 'subject') if ref else (None, number, 'bounce') if not refs else (refs[0], number, 'domain'))
             for ref, number, how in wanted:
-                if number in done:
-                    continue
                 raw = next((item[1] for item in box.fetch(number, '(BODY.PEEK[])')[1] if isinstance(item, tuple)), None)
-                if raw is None:  # a server may slip another message's flag change in first, or send no body: try again next time
+                if raw is None:  # a server may send no body: try again next time
                     continue
-                done.add(number)
                 message = email.message_from_bytes(raw, policy=email.policy.default)
                 sender, ident, part = clean_email(message['From']), str(message['Message-ID']), message.get_body(('plain', 'html'))
                 full = (raw.decode('utf-8', 'replace') + ' '.join(str(piece.get_content()) for piece in message.walk() if piece.get_content_maintype() == 'text')).lower()  # decoded, so no line break splits an address
