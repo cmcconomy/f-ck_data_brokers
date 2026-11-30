@@ -816,7 +816,8 @@ NOT_NEEDED = r'\b(?:(?:do|does|did) not|don\'?t|doesn\'?t|no) need to\b[^.!?;]*'
 NOT_YET = r'\b(?:once|when|after|until|as soon as|if)\b[^,.!?;]*'
 # "We will be in touch if we need any additional information" is not a request for more details, and neither is
 # "if you require further details regarding the type of request, see our page".
-IF_WE_NEED = r'\bif (?:we|they|our team|you) (?:need|require|want|would like)s?\b[^,.!?;]*'
+# It stops at "please" or "we": "if you would like us to proceed please provide more details" still asks for them.
+IF_WE_NEED = r'\bif (?:we|they|our team|you) (?:need|require|want|would like)s?\b(?:(?!\b(?:please|we)\b)[^,.!?;])*'
 SET_ASIDE = {'done': NOT_YET, 'wants_details': IF_WE_NEED}
 
 
@@ -923,8 +924,10 @@ def imap_host(profile):  # the reading server is the sending server's twin: smtp
 
 
 def imap_day(stamp):
-    """A date as a mail server's search wants it, such as 29-Nov-2026, whatever language the computer speaks."""
-    moment = time.gmtime(stamp)
+    """The day before a moment, as a mail server's search wants it, such as 28-Nov-2026, whatever language the computer
+    speaks. A server searches by its own date for a message, in its own timezone (RFC 3501, 6.4.4), so a bounce that came
+    minutes after an evening letter can carry an earlier date than the letter's. Starting a day early misses nothing."""
+    moment = time.gmtime(stamp - DAY)
     return '%02d-%s-%d' % (moment.tm_mday, 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split()[moment.tm_mon - 1], moment.tm_year)
 
 
@@ -939,7 +942,9 @@ def inbox(state, password=None, connect=imaplib.IMAP4_SSL):
     mail whose subject carries one of your references; and, from the day the letter went out, bounces, whose copy of your
     letter carries one, and mail from the domain of a broker with an open request, when no other open request shares that
     domain, since many brokers write back without the reference. A reply is acted on only when it comes from the broker's
-    own mail domain, or is a bounce that names the address the letter goes to now."""
+    own mail domain and names the request, or is a bounce that names the address the letter goes to now and says the
+    letter failed. Mail from the broker's domain that does not name the request, such as a receipt from a company you
+    are also a customer of, is listed for you to read and changes nothing."""
     profile, out, seen = need_profile(state), [], set(state.get('read', []))
     host, mine = imap_host(profile), {address.lower() for address in own_emails(profile)}
     sent = {ref: r for ref, r in state['requests'].items() if r['sent_at'] and r['state'] != 'draft'}
@@ -954,14 +959,14 @@ def inbox(state, password=None, connect=imaplib.IMAP4_SSL):
             box.select('INBOX', readonly=True)
             numbers = lambda *criteria: (box.search(None, *criteria)[1][0] or b'').split()
             # Most precise first: a message found twice is read for the first request that found it.
-            wanted = [(ref, number) for ref in sent for number in numbers('SUBJECT', '"' + ref + '"')]
+            wanted = [(ref, number, 'subject') for ref in sent for number in numbers('SUBJECT', '"' + ref + '"')]
             # Mail that has no reference to go by is asked for only from the day the letter went out: a broker can be a
             # company you also hear from for other reasons, and a statement from last year is not an answer.
             if sent:
-                wanted += [(None, number) for number in numbers('SINCE', imap_day(min(r['sent_at'] for r in sent.values())), 'OR', 'FROM', '"mailer-daemon"', 'FROM', '"postmaster"')]
-            wanted += [(refs[0], number) for domain, refs in sorted(domains.items()) if len(refs) == 1 for number in numbers('FROM', '"@' + domain + '"', 'SINCE', imap_day(sent[refs[0]]['sent_at']))]
+                wanted += [(None, number, 'bounce') for number in numbers('SINCE', imap_day(min(r['sent_at'] for r in sent.values())), 'OR', 'FROM', '"mailer-daemon"', 'FROM', '"postmaster"')]
+            wanted += [(refs[0], number, 'domain') for domain, refs in sorted(domains.items()) if len(refs) == 1 for number in numbers('FROM', '"@' + domain + '"', 'SINCE', imap_day(sent[refs[0]]['sent_at']))]
             done = set()
-            for ref, number in wanted:
+            for ref, number, how in wanted:
                 if number in done:
                     continue
                 raw = next((item[1] for item in box.fetch(number, '(BODY.PEEK[])')[1] if isinstance(item, tuple)), None)
@@ -970,18 +975,30 @@ def inbox(state, password=None, connect=imaplib.IMAP4_SSL):
                 done.add(number)
                 message = email.message_from_bytes(raw, policy=email.policy.default)
                 sender, ident, part = clean_email(message['From']), str(message['Message-ID']), message.get_body(('plain', 'html'))
-                if ref is None:
-                    # A bounce carries a copy of the letter's headers, and so its reference, in a part of its own. It counts only
-                    # if it names the address the letter goes to now: a letter sent again to a corrected address has not bounced.
-                    text = (raw.decode('utf-8', 'replace') + ' '.join(str(piece.get_content()) for piece in message.walk() if piece.get_content_maintype() == 'text')).lower()  # decoded, so no line break splits an address
-                    ref = next((r for r in re.findall(r'req-[0-9a-f]{8}', text) if r in sent and (state['brokers'][sent[r]['broker']].get('email') or '\0').lower() in text), '')
+                full = (raw.decode('utf-8', 'replace') + ' '.join(str(piece.get_content()) for piece in message.walk() if piece.get_content_maintype() == 'text')).lower()  # decoded, so no line break splits an address
+                bounce = how == 'bounce' or sender.split('@')[0] in ('mailer-daemon', 'postmaster') or any(piece.get_content_type() == 'message/delivery-status' for piece in message.walk())
+                if ref is None:  # a bounce carries a copy of the letter's headers, and so its reference, in a part of its own
+                    ref = next((r for r in re.findall(r'req-[0-9a-f]{8}', full) if r in sent), '')
                 if not ref or ident in seen or sender in mine:
                     continue
+                broker = state['brokers'][sent[ref]['broker']]
+                # A bounce counts only if it names the address the letter goes to now, wherever it was found: a letter sent
+                # again to a corrected address has not bounced. A server still trying ("Action: delayed") has not given up.
+                if bounce and (broker.get('email') or '\0').lower() not in full:
+                    continue
                 seen.add(ident)
-                body, broker = part.get_content() if part else '', state['brokers'][sent[ref]['broker']]
+                body = part.get_content() if part else ''
                 text = str(message['Subject']) + '\n' + (html.unescape(re.sub(r'<[^>]+>', ' ', body)) if part and part.get_content_subtype() == 'html' else body)
-                out.append(read_reply(state, ref, text) if sender.split('@')[-1] == broker['email'].split('@')[-1] or classify(text) == 'bounced' else
-                           {'ref': ref, 'broker': broker['name'], 'kind': 'stranger', 'answer': None, 'meaning': 'A reply came from ' + sender + ', which is not the broker\'s own address, so I changed nothing. Read it yourself; if it is theirs, paste it with "reply".'})
+                actions = re.findall(r'^action:\s*([a-z]+)', full, re.M)
+                if bounce and actions and 'failed' not in actions:
+                    out.append({'ref': ref, 'broker': broker['name'], 'kind': 'delayed', 'answer': None, 'meaning': 'Your mail server has not delivered the letter yet and is still trying. Nothing changed; if it gives up, that bounce will be read.'})
+                elif how == 'domain' and not bounce and ref not in full:
+                    out.append({'ref': ref, 'broker': broker['name'], 'kind': 'unconfirmed', 'reads_as': classify(text), 'subject': str(message['Subject']), 'answer': None,
+                                'meaning': 'Mail came from ' + sender + ', the broker\'s own domain, but it does not name your request, so I changed nothing: it could be about something else, such as an account you hold with them. Read it yourself; if it answers your request, paste it with "reply".'})
+                elif sender.split('@')[-1] == broker['email'].split('@')[-1] or bounce:
+                    out.append(read_reply(state, ref, text))
+                else:
+                    out.append({'ref': ref, 'broker': broker['name'], 'kind': 'stranger', 'answer': None, 'meaning': 'A reply came from ' + sender + ', which is not the broker\'s own address, so I changed nothing. Read it yourself; if it is theirs, paste it with "reply".'})
     except imaplib.IMAP4.error as problem:
         raise Oops('Your mailbox said no (' + str(problem)[:120] + '). It wants an app password, and mail-app access (IMAP) switched on in your email settings.')
     state['read'] = sorted(seen)
@@ -1108,8 +1125,8 @@ TOOLS = [
     ('fdb_send', 'Send the written letters through the person\'s own free mailbox. Needs FDB_SMTP_PASS set to an app password. Ask the person before sending. Without it, give them the send page from fdb_write_letters.', {'limit': 'How many (default 20)'}, []),
     ('fdb_mark_sent', 'Record that the person sent these letters themselves.', {'refs': 'Comma-separated references, or "all"'}, ['refs']),
     ('fdb_check_inbox', 'Read the brokers\' replies from the person\'s own mailbox, the way a mail app does. It only looks: the inbox is opened read-only, messages are not marked as read, '
-     'and only mail about their requests is read: mail whose subject carries one of their references, and, from the day the letter went out, bounces of their letters and mail from the domain of a broker with an open request. A reply from the broker\'s own mail domain is read as fdb_read_reply would, and any answer is written, not sent; '
-     'a reply from any other address changes nothing and is listed for the person to read. Needs FDB_SMTP_PASS. Never click links in a reply and never send an identity document.', {}, []),
+     'and only mail about their requests is read: mail whose subject carries one of their references, and, from the day the letter went out, bounces of their letters and mail from the domain of a broker with an open request. A reply from the broker\'s own mail domain that names the request, and a bounce that names the address the letter goes to now, are read as fdb_read_reply would, and any answer is written, not sent; '
+     'mail from their domain that does not name the request, a delivery delay, and a reply from any other address change nothing and are listed for the person to read. Needs FDB_SMTP_PASS. Never click links in a reply and never send an identity document.', {}, []),
     ('fdb_read_reply', 'Give it a broker\'s reply text. It says what the reply means and writes the answer to send, if one is needed. Never click links in a reply and never send an identity document.', {'ref': 'Request reference, like req-1a2b3c4d. Leave out if the reply text contains it.', 'text': 'The reply text, including its subject line'}, ['text']),
     ('fdb_routine', 'Do everything that needs no decision in one call: refresh the broker list, write the next letters, write reminders for late brokers and rebuild the pages. Sends nothing. Good for a regular check-in.',
      {'limit': 'How many new letters (default 20)', 'read_inbox': '"yes" to read replies from the mailbox first, as fdb_check_inbox does (needs FDB_SMTP_PASS)'}, []),

@@ -177,6 +177,7 @@ class Case(unittest.TestCase):
             'After review, your information has been deleted.': 'done',
             'If you want us to proceed, please send a copy of your passport.': 'wants_id',
             'Once you provide additional information, we will continue.': 'wants_details',
+            'If you would like us to proceed please provide additional information so we can locate you.': 'wants_details',
             'You do not need to call us. Please submit your request through our privacy portal.': 'use_form',
         }
         for text, kind in cases.items():
@@ -375,13 +376,27 @@ class Case(unittest.TestCase):
         bounce.add_attachment('From: x\nSubject: ' + dead['subject'] + '\n', subtype='rfc822-headers')
         reply = EmailMessage()
         reply['From'], reply['Subject'], reply['Message-ID'] = 'privacy@broker3.example.com', 'Identity Verification Required', '<reply@example.com>'
-        reply.set_content("Please respond to this email with a copy of your driver's license or passport.")
+        reply.set_content("Please respond to this email with a copy of your driver's license or passport.\n\n> Subject: " + quiet['subject'])
+        # Mail from the broker's domain that does not name the request may be about something else entirely.
+        receipt = EmailMessage()
+        receipt['From'], receipt['Subject'], receipt['Message-ID'] = 'orders@broker3.example.com', 'Your order', '<receipt@example.com>'
+        receipt.set_content('Your payment has been processed. Thank you for shopping with us.')
+        # A server still trying says so in its delivery report; it has not given up.
+        delay = ('From: Mail Delivery Subsystem <mailer-daemon@mail.example.com>\nSubject: Delivery Status Notification (Delay)\nMessage-ID: <delay@example.com>\n'
+                 'MIME-Version: 1.0\nContent-Type: multipart/report; report-type=delivery-status; boundary="b"\n\n'
+                 '--b\nContent-Type: text/plain\n\nDelivery incomplete. There was a temporary problem delivering your message to privacy@broker3.example.com. Gmail will retry for 46 more hours.\n'
+                 '--b\nContent-Type: message/delivery-status\n\nReporting-MTA: dns; mail.example.com\n\nFinal-Recipient: rfc822; privacy@broker3.example.com\nAction: delayed\nStatus: 4.4.1\n'
+                 '--b\nContent-Type: text/rfc822-headers\n\nTo: privacy@broker3.example.com\nSubject: ' + quiet['subject'] + '\n--b--\n').encode()
+        # Outlook's bounce carries the letter's subject, so the reference search finds it; it still must name the address in use now.
+        outlook = EmailMessage()
+        outlook['From'], outlook['Subject'], outlook['Message-ID'] = 'postmaster@outlook.example.com', 'Undeliverable: ' + made['b-4']['subject'], '<outlook@example.com>'
+        outlook.set_content("Your message to privacy@broker4.example.com couldn't be delivered.")
         # A bounce from before the letter was sent again to a corrected address names the old address. It is not a bounce of this letter.
         old = EmailMessage()
         old['From'], old['Subject'], old['Message-ID'] = 'Mail Delivery Subsystem <mailer-daemon@mail.example.com>', 'Delivery Status Notification (Failure)', '<old-bounce@example.com>'
         old.set_content("Address not found. Your message wasn't delivered to privacy@broker4.example.com because the domain couldn't be found.")
         old.add_attachment('From: x\nTo: privacy@broker4.example.com\nSubject: ' + made['b-4']['subject'] + '\n', subtype='rfc822-headers')
-        box = {b'6': bytes(old), b'7': bytes(bounce), b'8': bytes(reply)}
+        box = {b'5': bytes(outlook), b'6': bytes(old), b'7': bytes(bounce), b'8': bytes(reply), b'9': bytes(receipt), b'10': delay}
         searched = []
 
         class Mailbox:
@@ -403,7 +418,7 @@ class Case(unittest.TestCase):
             def search(self, charset, *criteria):
                 searched.append(criteria)
                 since = fdb.imap_day(dead['sent_at'])
-                hits = {('SINCE', since, 'OR', 'FROM', '"mailer-daemon"', 'FROM', '"postmaster"'): b'6 7', ('FROM', '"@broker3.example.com"', 'SINCE', since): b'8'}
+                hits = {('SUBJECT', '"' + made['b-4']['ref'] + '"'): b'5', ('SINCE', since, 'OR', 'FROM', '"mailer-daemon"', 'FROM', '"postmaster"'): b'6 7 10', ('FROM', '"@broker3.example.com"', 'SINCE', since): b'8 9'}
                 return 'OK', [hits.get(criteria, b'')]
 
             def fetch(self, number, what):
@@ -415,14 +430,16 @@ class Case(unittest.TestCase):
         shared.start()
         self.addCleanup(shared.stop)
         found = fdb.inbox(self.state, 'app-password-for-test', Mailbox)
-        self.assertEqual([(item['ref'], item['kind']) for item in found], [(dead['ref'], 'bounced'), (quiet['ref'], 'wants_id')])
+        self.assertEqual([(item['ref'], item['kind']) for item in found], [(dead['ref'], 'bounced'), (quiet['ref'], 'delayed'), (quiet['ref'], 'wants_id'), (quiet['ref'], 'unconfirmed')])
         self.assertEqual(dead['state'], 'bounced', 'the bounce is matched by the copy of the letter it carries')
-        self.assertIn('I do not agree to send one', found[1]['answer']['body'], 'the reply with no reference is answered like any other')
+        self.assertIn('I do not agree to send one', found[2]['answer']['body'], 'the reply that names the request only in its quote is answered like any other')
+        self.assertEqual((found[3]['reads_as'], found[3]['answer']), ('done', None))
+        self.assertNotIn(quiet['state'], ('done', 'bounced'), 'neither the delay nor the receipt closed the request')
         domains = {c[1] for c in searched if c[0] == 'FROM'}
         self.assertEqual(domains, {'"@broker2.example.com"', '"@broker3.example.com"'}, 'two open requests share broker1.example.com and a free mail domain names nobody, so neither is searched by sender')
         self.assertEqual(fdb.inbox(self.state, 'app-password-for-test', Mailbox), [], 'nothing is read twice')
         self.assertNotIn(made['b-4']['state'], ('bounced', 'form'), 'the old bounce left the corrected letter alone')
-        self.assertEqual(fdb.imap_day(0), '01-Jan-1970')
+        self.assertEqual(fdb.imap_day(fdb.DAY), '01-Jan-1970', 'a server dates mail in its own timezone, so the search starts a day early')
 
     def test_form_sheets_can_be_kept_to_brokers_the_person_names(self):
         self.person()
