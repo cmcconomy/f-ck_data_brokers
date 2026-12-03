@@ -1237,7 +1237,7 @@ ASKS = [
     ('street address', r'\b(?:address|street)\b'),
     ('name', r'\bname\b|firstname|lastname'),
     ('city', r'\b(?:city|town|locality)\b'),
-    ('region', r'\b(?:state|province|region|territor(?:y|ies)|county)\b'),
+    ('region', r'\b(?:(?<!please )state(?! (?:the|what|which|why|your|any))|province|region|territor(?:y|ies)|county)\b'),  # "please state what..." is a verb
     ('country', r'\bcountry\b'),
 ]
 # What every letter already gives a broker. A form asking for anything else is asking for more than it needs to find you.
